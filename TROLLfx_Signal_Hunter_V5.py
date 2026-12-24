@@ -1,4 +1,4 @@
-"""TROLLfx Signal Hunter 0.6.2 — SDRconnect companion, receive only.
+"""TROLLfx Signal Hunter 0.6.3 — SDRconnect companion, receive only.
 Windows: py -m pip install "websockets>=15,<17"
 Run: py TROLLfx_Signal_Hunter_V5.py
 Protocol: https://sdrplay.com/websocket-api/
@@ -602,6 +602,90 @@ def record_audio(radio,antenna,layout,cancel,emit,directory=RECORD_DIR,max_secon
             except Exception: pass
 
 
+# Gain Lab is a manual, read-only experiment at the currently tuned channel.
+GAIN_FACTORS={
+    "RF gain": ("lna_state",),
+    "IF gain / IF AGC": (),
+    "RF notch": ("rf_notch_enable",),
+    "DAB notch": ("dab_notch_enable",),
+    "Audio AGC": ("agc_enable","agc_threshold"),
+    "Audio limiter": ("audio_limiters",),
+}
+GAIN_DIR=Path.home()/"TROLLfx_Signal_Hunter"/"gain_lab"
+
+def gain_snapshot(radio):
+    if not truth(radio.get("started")): raise RuntimeError("Start SDRconnect first.")
+    state=radio.state()
+    if any(not (number(state[k]) or 0)>0 for k in ("device_center_frequency","device_vfo_frequency","filter_bandwidth")) or state["demodulator"] not in MODES:
+        raise RuntimeError("Missing or invalid tuning readback.")
+    context=radio.audio_settings()
+    if not (number(context.get("device_sample_rate")) or 0)>0:
+        raise RuntimeError("Hardware sample rate unavailable; cannot match gain trials.")
+    # Optional context from the documented API; blanks never mean off.
+    for key in ("noise_reduction_strength","squelch_threshold"):
+        try: context[key]=radio.get(key,timeout=1) or None
+        except Exception: context[key]=None
+    return {"state":state,"context":context}
+
+def gain_mismatch(base, trial):
+    for k in ("antenna","factor","dwell"):
+        if base[k]!=trial[k]: return k+" changed"
+    for k in TUNE_KEYS:
+        if not same(base["state"][k],trial["state"][k]): return k+" changed"
+    allowed=GAIN_FACTORS[base["factor"]]
+    for k,v in base["context"].items():
+        if k not in allowed and not same(v,trial["context"].get(k)):
+            return k+" changed (or readback availability changed)"
+    return None
+
+def gain_capture(radio,trial,cancel,emit,interval=1.0):
+    if cancel.is_set(): raise RuntimeError("Gain measurement canceled.")
+    trial=dict(trial)
+    reference=trial.pop("reference",None)
+    before=gain_snapshot(radio); trial.update(before)
+    if reference:
+        mismatch=gain_mismatch(reference,trial)
+        if mismatch: raise RuntimeError("Not comparable to baseline: "+mismatch+". Restore the setting or start a new session.")
+    if cancel.wait(min(2.0,interval*2)): raise RuntimeError("Gain measurement canceled.")
+    start=time.monotonic(); end=start+trial["dwell"]
+    samples=[]
+    while time.monotonic()<end:
+        if cancel.is_set(): raise RuntimeError("Gain measurement canceled.")
+        f,p,s=radio.sample()
+        if not same(f,before["state"]["device_vfo_frequency"]): raise RuntimeError("Frequency changed during gain measurement.")
+        samples.append({"elapsed_s":round(time.monotonic()-start,3),"power_api_db":p,"snr_db":s})
+        emit("sample",f,p,s)
+        emit("gain_progress",max(0,math.ceil(end-time.monotonic())),len(samples))
+        cancel.wait(min(interval,max(0,end-time.monotonic())))
+    if cancel.is_set(): raise RuntimeError("Gain measurement canceled.")
+    after=gain_snapshot(radio)
+    if any(not same(before["state"][k],after["state"][k]) for k in TUNE_KEYS) or any(not same(v,after["context"].get(k)) for k,v in before["context"].items()):
+        raise RuntimeError("Receiver settings changed during capture; no trial saved.")
+    if cancel.is_set(): raise RuntimeError("Gain measurement canceled.")
+    snrs=[x["snr_db"] for x in samples if x["snr_db"] is not None]
+    powers=[x["power_api_db"] for x in samples if x["power_api_db"] is not None]
+    if len(snrs)<3: raise RuntimeError("Too few valid SNR samples; no trial saved.")
+    trial.update(utc=utc(),samples=samples,median_snr_db=median(snrs),median_power_api_db=median(powers),
+                 snr_min_db=min(snrs),snr_max_db=max(snrs),snr_count=len(snrs),
+                 unknown_context=[k for k,v in before["context"].items() if v is None or v==""])
+    return trial
+
+def gain_best(rows):
+    # Ranking is descriptive, not calibrated. Don't recommend a reported overload or unknown overload.
+    candidates=[r for r in rows if r["overload"]=="No"]
+    return max(candidates,key=lambda r:r["median_snr_db"]) if candidates else None
+
+def save_gain_session(session,rows,directory=GAIN_DIR):
+    directory=Path(directory); directory.mkdir(parents=True,exist_ok=True)
+    path=directory/(session+".json")
+    tmp=path.with_suffix(".tmp")
+    best=gain_best(rows)
+    result={"schema":1,"session":session,"note":"Manual, uncalibrated matched receiver trials; reported overload and setting labels are user observations. Fading and unknown context limit conclusions.",
+            "best_observed_no_reported_overload":best["setting"] if best else None,"trials":rows}
+    tmp.write_text(json.dumps(result,indent=2,allow_nan=False),encoding="utf-8")
+    tmp.replace(path)
+    return path
+
 class Worker(threading.Thread):
     def __init__(self, cmds, events):
         super().__init__(daemon=True)
@@ -711,6 +795,9 @@ class Worker(threading.Thread):
                     self.emit("status",f"Tuned {args.name} • {args.hz/1e6:.6f} MHz • {actual['filter_bandwidth']} Hz filter")
                 elif cmd=="scan": self.scan(*args)
                 elif cmd=="capture": self.capture(args)
+                elif cmd=="gain_capture":
+                    result=gain_capture(self.radio,args,self.cancel,self.emit)
+                    self.emit("gain_result",result)
                 elif cmd=="audio_read":
                     self.emit("audio_state",self.radio.audio_settings())
                 elif cmd=="audio_set":
@@ -726,8 +813,9 @@ class Worker(threading.Thread):
                 if cmd=="connect":
                     self.disconnect(); self.emit("disconnected",str(e))
                 elif cmd in ("audio_read","audio_set"): self.emit("audio_error",str(e))
+                elif cmd=="gain_capture": self.emit("gain_error",str(e))
             finally:
-                if cmd in ("tune","scan","capture","record","audio_read","audio_set"): self.emit("busy",False)
+                if cmd in ("tune","scan","capture","record","audio_read","audio_set","gain_capture"): self.emit("busy",False)
         self.disconnect()
 
 LAB_ANTENNAS=("Original MLA-30+","Long wire / water pipe","Long wire / counterpoise")
@@ -1231,10 +1319,151 @@ class AudioPanel:
         self.message.set(message)
 
 
+class GainLab:
+    def __init__(self,root,request,ready,get_antenna,cancel):
+        import tkinter as tk
+        from tkinter import ttk, messagebox
+        self.win=tk.Toplevel(root); self.win.title("TROLLfx • Gain Lab ALPHA")
+        self.win.geometry("950x720"); self.win.minsize(760,600)
+        self.win.transient(root); self.win.configure(bg="#17211e")
+        self.win.protocol("WM_DELETE_WINDOW",self.win.withdraw)
+        self.request=request; self.ready=ready; self.get_antenna=get_antenna
+        self.cancel=cancel; self.messagebox=messagebox
+        self.rows=[]; self.pending=False; self.session=uuid.uuid4().hex[:12]
+        self.factor=tk.StringVar(value="RF gain"); self.setting=tk.StringVar()
+        self.overload=tk.StringVar(value="Unknown"); self.dwell=tk.StringVar(value="15")
+        self.notes=tk.StringVar(); self.live=tk.StringVar(value="Waiting for receiver")
+        self.status=tk.StringVar(value="Tune a stable signal first, then capture the starting setting.")
+        self.summary=tk.StringVar(value="No baseline yet.")
+        self.file=tk.StringVar(value="Completed trials are saved locally.")
+        frame=ttk.Frame(self.win,padding=12); frame.pack(fill="both",expand=True)
+        ttk.Label(frame,text="GAIN LAB  /  Manual A/B tests",font=("Segoe UI",17,"bold")).pack(anchor="w")
+        ttk.Label(frame,text="Keep the same antenna, tuned channel, bandwidth and other controls. Adjust one setting in SDRconnect between captures; do not change anything during capture.",wraplength=880).pack(anchor="w",pady=5)
+        ttk.Label(frame,textvariable=self.live,font=("Consolas",14,"bold")).pack(anchor="w",pady=3)
+        config=ttk.Frame(frame); config.pack(fill="x",pady=4)
+        ttk.Label(config,text="Test one control").grid(row=0,column=0,sticky="w")
+        self.factor_box=ttk.Combobox(config,textvariable=self.factor,values=tuple(GAIN_FACTORS),state="readonly",width=19)
+        self.factor_box.grid(row=0,column=1,sticky="w",padx=5)
+        ttk.Label(config,text="Dwell (s)").grid(row=0,column=2,sticky="w")
+        self.dwell_entry=ttk.Entry(config,textvariable=self.dwell,width=6); self.dwell_entry.grid(row=0,column=3,sticky="w",padx=5)
+        ttk.Label(config,text="Overload shown?").grid(row=0,column=4,sticky="w")
+        self.overload_box=ttk.Combobox(config,textvariable=self.overload,values=("Unknown","No","Yes"),state="readonly",width=9)
+        self.overload_box.grid(row=0,column=5,sticky="w",padx=5)
+        ttk.Label(config,text="Actual setting label").grid(row=1,column=0,sticky="w",pady=5)
+        self.setting_entry=ttk.Entry(config,textvariable=self.setting,width=42); self.setting_entry.grid(row=1,column=1,columnspan=5,sticky="ew",padx=5)
+        ttk.Label(config,text="Notes (optional)").grid(row=2,column=0,sticky="w")
+        self.notes_entry=ttk.Entry(config,textvariable=self.notes,width=42); self.notes_entry.grid(row=2,column=1,columnspan=5,sticky="ew",padx=5)
+        config.columnconfigure(5,weight=1)
+        bar=ttk.Frame(frame); bar.pack(fill="x",pady=5)
+        self.capture_btn=ttk.Button(bar,text="Capture baseline",command=self.start); self.capture_btn.pack(side="left")
+        self.stop_btn=ttk.Button(bar,text="Cancel capture",command=self.cancel.set); self.stop_btn.pack(side="left",padx=5)
+        self.new_btn=ttk.Button(bar,text="New session",command=self.new_session); self.new_btn.pack(side="left")
+        self.chart_mode=tk.StringVar(value="Median SNR")
+        ttk.Combobox(bar,textvariable=self.chart_mode,values=("Median SNR","Received power"),state="readonly",width=17).pack(side="right")
+        ttk.Label(frame,textvariable=self.status,wraplength=880).pack(anchor="w",pady=4)
+        self.canvas=tk.Canvas(frame,bg="#101a16",height=155,highlightthickness=0)
+        self.canvas.pack(fill="x",pady=4); self.canvas.bind("<Configure>",self.draw)
+        self.chart_mode.trace_add("write",self.draw)
+        tableframe=ttk.Frame(frame); tableframe.pack(fill="both",expand=True)
+        columns=("setting","snr","delta","power","overload","n")
+        self.table=ttk.Treeview(tableframe,columns=columns,show="headings",height=6)
+        for col,heading,width in zip(columns,("Setting / trial","Median SNR","Δ SNR","API power","Overload","Samples"),(280,100,90,105,100,80)):
+            self.table.heading(col,text=heading); self.table.column(col,width=width,minwidth=60,anchor="w" if col=="setting" else "center")
+        scroll=ttk.Scrollbar(tableframe,command=self.table.yview); self.table.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right",fill="y"); self.table.pack(fill="both",expand=True)
+        ttk.Label(frame,textvariable=self.summary,wraplength=900).pack(anchor="w",pady=5)
+        ttk.Label(frame,textvariable=self.file,wraplength=900).pack(anchor="w")
+        self.sync()
+    def sync(self):
+        ok=self.ready() and not self.pending
+        self.capture_btn.configure(text="Capture trial" if self.rows else "Capture baseline",state="normal" if ok else "disabled")
+        self.stop_btn.configure(state="normal" if self.pending else "disabled")
+        self.new_btn.configure(state="normal" if not self.pending else "disabled")
+        for widget in (self.factor_box,self.dwell_entry):
+            widget.configure(state="disabled" if self.rows or self.pending else "readonly" if widget is self.factor_box else "normal")
+        self.overload_box.configure(state="disabled" if self.pending else "readonly")
+        for widget in (self.setting_entry,self.notes_entry): widget.configure(state="disabled" if self.pending else "normal")
+    def new_session(self):
+        if self.pending: return
+        if self.rows and not self.messagebox.askyesno("New Gain Lab session","Start a fresh baseline? Previous trials remain in the saved local JSON if saving succeeded.",parent=self.win): return
+        self.rows=[]; self.session=uuid.uuid4().hex[:12]; self.setting.set(""); self.notes.set(""); self.overload.set("Unknown")
+        self.status.set("Tune a stable signal and capture the starting setting.")
+        self.file.set("Completed trials are saved locally."); self.refresh(); self.sync()
+    def start(self):
+        if not self.ready() or self.pending: return
+        try:
+            dwell=int(self.dwell.get())
+            if not 5<=dwell<=120: raise ValueError()
+        except ValueError: self.status.set("Dwell must be 5–120 seconds."); return
+        setting=self.setting.get().strip()
+        if not setting: self.status.set("Enter the actual setting from SDRconnect, e.g. RF gain 4, or RF notch Off."); return
+        trial={"setting":setting,"factor":self.factor.get(),"overload":self.overload.get(),
+               "dwell":dwell,"antenna":self.get_antenna(),"notes":self.notes.get().strip()}
+        if self.rows: trial["reference"]={k:v for k,v in self.rows[0].items() if k!="samples"}
+        self.pending=True
+        self.status.set("Reading current receiver settings… Keep device controls unchanged.")
+        self.sync()
+        self.request(trial)
+    def progress(self,seconds,count):
+        self.status.set(f"Capturing • {seconds}s remaining • {count} samples • do not adjust controls")
+    def sample(self,f,p,s):
+        self.live.set(("—" if f is None else f"{f/1e6:.6f} MHz")+f"   |   SNR {fmt(s)} dB   |   Power {fmt(p)} API dB")
+    def finish(self,result):
+        self.pending=False; self.rows.append(result)
+        self.status.set("Measurement complete. Change only the selected control, label the new setting, and capture again.")
+        try: self.file.set("Local results: "+str(save_gain_session(self.session,self.rows)))
+        except Exception as e: self.file.set("SAVE FAILED: "+str(e)+". Trials remain in this window; retry by capturing another trial.")
+        self.overload.set("Unknown"); self.refresh(); self.sync()
+    def fail(self,msg):
+        self.pending=False; self.status.set(msg); self.sync()
+    def refresh(self):
+        self.table.delete(*self.table.get_children())
+        if not self.rows: self.summary.set("No baseline yet."); self.draw(); return
+        baseline=self.rows[0]
+        for i,r in enumerate(self.rows):
+            self.table.insert("","end",values=(("A • " if i==0 else f"{i+1} • ")+r["setting"],fmt(r["median_snr_db"]),
+                f"{r['median_snr_db']-baseline['median_snr_db']:+.1f}",fmt(r["median_power_api_db"]),r["overload"],r["snr_count"]))
+        best=gain_best(self.rows)
+        message=("Highest observed SNR without reported overload: "+best["setting"]+f" ({best['median_snr_db']:.1f} dB, {best['median_snr_db']-baseline['median_snr_db']:+.1f} dB vs A)." if best else "No trial explicitly marked overload-free. No preferred setting suggested.")
+        repeats=[r for r in self.rows[1:] if r["setting"]==baseline["setting"]]
+        if repeats:
+            diff=repeats[-1]["median_snr_db"]-baseline["median_snr_db"]
+            message+=f" A-repeat drift {diff:+.1f} dB." + (" Fading/conditions may dominate." if abs(diff)>=2 else "")
+        else: message+=" Repeat the original A setting to check fading."
+        unknown=sorted({k for r in self.rows for k in r["unknown_context"]})
+        if unknown: message+=f" {len(unknown)} unavailable context fields; manual labels are not verified."
+        self.summary.set(message); self.draw()
+    def draw(self,*_):
+        c=self.canvas; c.delete("all"); w=max(1,c.winfo_width()); h=max(155,c.winfo_height())
+        key="median_snr_db" if self.chart_mode.get()=="Median SNR" else "median_power_api_db"
+        rows=self.rows if len(self.rows)<=8 else [self.rows[0]]+self.rows[-7:]
+        vals=[r[key] for r in rows if r[key] is not None]
+        if not vals: c.create_text(w/2,h/2,text="Capture a baseline to compare settings",fill="#91a999"); return
+        lo,hi=min(vals),max(vals)
+        if key=="median_snr_db": lo=min(0,lo); hi=max(0,hi)
+        else: lo=lo-5
+        if hi-lo<1: hi=lo+1
+        left=48; right=max(left+1,w-12); top=16; bottom=h-37
+        def y(v): return bottom-(v-lo)/(hi-lo)*(bottom-top)
+        for v in (lo,(lo+hi)/2,hi):
+            c.create_line(left,y(v),right,y(v),fill="#344a40")
+            c.create_text(left-5,y(v),text=f"{v:.1f}",anchor="e",fill="#91a999")
+        step=(right-left)/len(rows)
+        for i,r in enumerate(rows):
+            x=left+step*(i+.5); v=r[key]
+            if v is not None:
+                color="#e9ae72" if r["overload"]=="Yes" else "#a8e58b" if r["overload"]=="No" else "#74bdf7"
+                base_y=y(0) if key=="median_snr_db" else bottom
+                c.create_rectangle(x-step*.32,min(y(v),base_y),x+step*.32,max(y(v),base_y),fill=color,outline="")
+                c.create_text(x,max(8,y(v)-9),text=f"{v:.1f}",fill="#d5e5c6")
+            tag="A" if r is self.rows[0] else r["setting"][:12]
+            c.create_text(x,bottom+12,text=tag,fill="#d5e5c6",font=("Segoe UI",9))
+        c.create_text(left,h-8,anchor="w",text="dB SNR" if key=="median_snr_db" else "API power dB • offset axis",fill="#91a999")
+
 def run_gui(url):
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
-    root=tk.Tk(); root.title("TROLLfx // SIGNAL HUNTER 0.6.2")
+    root=tk.Tk(); root.title("TROLLfx // SIGNAL HUNTER 0.6.3")
     root.geometry("1380x900"); root.minsize(800,600)
     bg="#17211e"; panel="#22312b"; fg="#d5e5c6"; accent="#b5e48b"; dim="#91a999"
     root.configure(bg=bg)
@@ -1242,7 +1471,7 @@ def run_gui(url):
     cmds,events=queue.Queue(),queue.Queue()
     worker=Worker(cmds,events); worker.start()
     connected=False; busy=False; closing=False; last_sample=None; recording=False
-    audio_panel=None
+    audio_panel=None; gain_panel=None
     rows=[]; trace=deque(maxlen=120)
     try: journal=Journal(DB_PATH)
     except Exception as exc:
@@ -1262,15 +1491,17 @@ def run_gui(url):
     def label(parent,text,size=10,color=fg):
         return tk.Label(parent,text=text,font=("Segoe UI",size),bg=bg,fg=color)
     header=tk.Frame(root,bg=bg); header.pack(fill="x",padx=16,pady=(12,4))
-    label(header,"TROLLfx  /  SIGNAL HUNTER 0.6.2",21,accent).pack(side="left")
+    label(header,"TROLLfx  /  SIGNAL HUNTER 0.6.3",21,accent).pack(side="left")
     conn=ttk.Button(header,text="Connect",command=lambda: cmds.put(("connect",endpoint.get().strip())))
     conn.pack(side="right"); ttk.Entry(header,textvariable=endpoint,width=26).pack(side="right",padx=6)
     toolsbar=tk.Frame(root,bg=bg); toolsbar.pack(fill="x",padx=16)
     pinned=tk.BooleanVar(value=False)
     def live_audio(): return audio_panel is not None and audio_panel.win.winfo_exists()
+    def live_gain(): return gain_panel is not None and gain_panel.win.winfo_exists()
     def float_window():
         root.attributes("-topmost",pinned.get())
         if live_audio(): audio_panel.win.attributes("-topmost",pinned.get())
+        if live_gain(): gain_panel.win.attributes("-topmost",pinned.get())
     ttk.Checkbutton(toolsbar,text="Always on top",variable=pinned,command=float_window).pack(side="left")
     def audio_request(cmd,args):
         if connected and not busy and not closing:
@@ -1282,6 +1513,15 @@ def run_gui(url):
         audio_panel.win.attributes("-topmost",pinned.get())
         if connected and not busy and not closing: audio_panel.read()
     ttk.Button(toolsbar,text="Audio / device status",command=open_audio).pack(side="left",padx=6)
+    def gain_request(trial):
+        if connected and not busy and not closing:
+            worker.cancel.clear(); setbusy(True); cmds.put(("gain_capture",trial))
+    def open_gain():
+        nonlocal gain_panel
+        if live_gain(): gain_panel.win.deiconify(); gain_panel.win.lift(); return
+        gain_panel=GainLab(root,gain_request,lambda:connected and not busy and not closing,setup_name,worker.cancel)
+        gain_panel.win.attributes("-topmost",pinned.get())
+    ttk.Button(toolsbar,text="GAIN LAB",command=open_gain).pack(side="left",padx=6)
     meter=tk.Frame(root,bg=bg); meter.pack(fill="x",padx=16,pady=6)
     for title,var in [("TUNED MHz",freq),("POWER (API dB)",power),("SNR (dB)",snr)]:
         frame=tk.Frame(meter,bg=panel,padx=15,pady=9); frame.pack(side="left",expand=True,fill="both",padx=3)
@@ -1357,6 +1597,7 @@ def run_gui(url):
         group_box.configure(state="disabled" if busy else "readonly")
         setup_entry.configure(state="disabled" if busy else "normal")
         if live_audio(): audio_panel.sync()
+        if live_gain(): gain_panel.sync()
     def tune(p):
         if connected and not busy: setbusy(True); cmds.put(("tune",p))
     def manual():
@@ -1636,6 +1877,12 @@ def run_gui(url):
             elif kind=="busy":
                 setbusy(a[0])
                 if lab_window and lab_window.win.winfo_exists(): lab_window.refresh()
+            elif kind=="gain_progress":
+                if live_gain(): gain_panel.progress(*a)
+            elif kind=="gain_result":
+                if live_gain(): gain_panel.finish(a[0])
+            elif kind=="gain_error":
+                if live_gain(): gain_panel.fail(a[0])
             elif kind=="audio_state":
                 if live_audio():
                     audio_panel.update(a[0]); audio_panel.message.set("Readback refreshed. Unavailable = unsupported or no response.")
@@ -1668,6 +1915,7 @@ def run_gui(url):
                 status.set(("Partial capture: "+str(meta["error"])+" • " if meta["error"] else "")+"WAV saved: "+path)
             elif kind=="sample":
                 f,p,s=a
+                if live_gain(): gain_panel.sample(f,p,s)
                 if last_sample and last_sample[0]!=f: trace.clear()
                 last_sample=(f,p,s,time.monotonic())
                 freq.set("—" if f is None else f"{f/1e6:.6f}"); power.set(fmt(p)); snr.set(fmt(s)); trace.append((s,p));
@@ -1906,8 +2154,41 @@ def self_test():
             except ValueError: pass
         assert [m["property"] for m in requests[n:] if m["event_type"]=="set_property"]==["audio_volume_percent","audio_limiters"]
         assert r.state()==before
-        r.close(); server.shutdown()
         print("PASS: audio readback and explicit allowlisted writes; unsupported fields, out-of-range volume and RF writes rejected.")
+        # Gain Lab real local WebSocket mock: deliberately vary only RF gain state.
+        start_req=len(requests)
+        trial={"setting":"RF A","factor":"RF gain","overload":"No","dwell":.25,"antenna":"TEST","notes":""}
+        a=gain_capture(r,trial,threading.Event(),lambda *e:None,interval=.035)
+        assert a["median_snr_db"]==10.4 and a["snr_count"]>=3
+        data.update(lna_state="4",signal_snr="14.4",signal_power="-85")
+        b=gain_capture(r,dict(trial,setting="RF B",reference=a),threading.Event(),lambda *e:None,interval=.035)
+        assert gain_mismatch(a,b) is None and abs(b["median_snr_db"]-a["median_snr_db"]-4)<.001
+        assert gain_best([a,b]) is b and gain_best([a,dict(b,overload="Yes")]) is a
+        assert gain_best([dict(a,overload="Unknown")]) is None
+        data["filter_bandwidth"]="6000"
+        try:
+            gain_capture(r,dict(trial,reference=a),threading.Event(),lambda *e:None,interval=.035)
+            raise AssertionError("Mismatched filter accepted")
+        except RuntimeError as exc: assert "filter_bandwidth changed" in str(exc)
+        data["filter_bandwidth"]=before["filter_bandwidth"]
+        data["audio_limiters"]="true"
+        try:
+            gain_capture(r,dict(trial,reference=a),threading.Event(),lambda *e:None,interval=.035)
+            raise AssertionError("Mismatched audio setting accepted")
+        except RuntimeError as exc: assert "audio_limiters changed" in str(exc)
+        data["audio_limiters"]="false"
+        c=threading.Event(); c.set()
+        try: gain_capture(r,trial,c,lambda *e:None); raise AssertionError("Canceled trial accepted")
+        except RuntimeError as exc: assert "canceled" in str(exc)
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            path=save_gain_session("mock",[a,b],td)
+            saved=json.loads(path.read_text())
+            assert saved["best_observed_no_reported_overload"]=="RF B" and len(saved["trials"])==2
+        assert all(m["event_type"]=="get_property" for m in requests[start_req:])
+        assert r.state()==before
+        print("PASS: read-only Gain Lab, matched RF trials, overload ranking, mismatches, cancellation and local JSON.")
+        r.close(); server.shutdown()
     assert len(select("40m / 20m"))==5 and len(select("Time signals"))==5
     assert number("NaN") is None and number("--") is None
     assert dwell_for(PRESETS[2],5)==65 and dwell_for(PRESETS[7],5)==32
