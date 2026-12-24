@@ -1,11 +1,11 @@
-"""TROLLfx Signal Hunter 0.6.1 — SDRconnect companion, receive only.
+"""TROLLfx Signal Hunter 0.6.2 — SDRconnect companion, receive only.
 Windows: py -m pip install "websockets>=15,<17"
 Run: py TROLLfx_Signal_Hunter_V5.py
 Protocol: https://sdrplay.com/websocket-api/
 IMPORTANT: deselect the SDRconnect active Bands button before cross-band scans.
 Logs: ~/TROLLfx_Signal_Hunter/measurements.sqlite3 (local only).
 Enable WebSocket Server in SDRconnect Preferences; start your receiver there.
-No changes to gain, bias-T, device selection, or persistent SDRconnect memories.
+No automatic RF gain, Bias-T, device selection, or memory changes. Audio controls require explicit user action.
 """
 import argparse, csv, json, math, queue, statistics, threading, time, sqlite3, uuid
 from pathlib import Path
@@ -165,6 +165,26 @@ PROFILES={
 }
 MODES = ("AM","SAM","USB","LSB","CW","NFM","WFM")
 TUNE_KEYS = ("device_center_frequency","device_vfo_frequency","demodulator","filter_bandwidth")
+AUDIO_CONTROLS = {
+    "audio_volume_percent": ("Playback volume (%)", "percent"),
+    "agc_enable": ("Audio AGC", "bool"),
+    "audio_limiters": ("Audio limiter", "bool"),
+    "audio_filter": ("Audio filters", "bool"),
+    "squelch_enable": ("Squelch", "bool"),
+    "noise_reduction_enable": ("Noise reduction", "bool"),
+}
+AUDIO_READ_ONLY = {"agc_threshold":"Audio AGC threshold (API)", "device_sample_rate":"Hardware sample rate (Hz)",
+                   "lna_state":"LNA state (optional / undocumented)", "rf_notch_enable":"RF notch (optional / undocumented)",
+                   "dab_notch_enable":"DAB notch (optional / undocumented)"}
+def audio_value(key,value):
+    if key not in AUDIO_CONTROLS: raise ValueError("Not an allowed audio control")
+    if AUDIO_CONTROLS[key][1]=="bool":
+        v=str(value).strip().lower()
+        if v not in ("true","false"): raise ValueError("Invalid Boolean")
+        return v
+    n=number(value)
+    if n is None or not 0<=n<=100 or n!=int(n): raise ValueError("Volume must be a whole number from 0 to 100")
+    return str(int(n))
 def number(v):
     try:
         n = float(v)
@@ -280,6 +300,19 @@ class Radio:
             try: result.append(str(self.get(k)))
             except Exception: result.append("")
         return tuple(result)
+    def audio_settings(self):
+        result={}
+        for key in (*AUDIO_CONTROLS,*AUDIO_READ_ONLY):
+            try:
+                raw=self.get(key,timeout=1)
+                result[key]=audio_value(key,raw) if key in AUDIO_CONTROLS else (str(raw) if raw not in ("",None) else None)
+            except Exception: result[key]=None
+        return result
+    def set_audio(self,key,value):
+        value=audio_value(key,value)
+        self.require_control()
+        audio_value(key,self.get(key))
+        return audio_value(key,self.set_checked(key,value))
     def sample(self):
         freq=number(self.get("device_vfo_frequency"))
         power=number(self.get("signal_power"))
@@ -678,6 +711,12 @@ class Worker(threading.Thread):
                     self.emit("status",f"Tuned {args.name} • {args.hz/1e6:.6f} MHz • {actual['filter_bandwidth']} Hz filter")
                 elif cmd=="scan": self.scan(*args)
                 elif cmd=="capture": self.capture(args)
+                elif cmd=="audio_read":
+                    self.emit("audio_state",self.radio.audio_settings())
+                elif cmd=="audio_set":
+                    key,value=args
+                    actual=self.radio.set_audio(key,value)
+                    self.emit("audio_changed",key,actual)
                 elif cmd=="record":
                     antenna,layout,trigger,threshold,left_only=args
                     record_audio(self.radio,antenna,layout,self.cancel,self.emit,
@@ -686,8 +725,9 @@ class Worker(threading.Thread):
                 self.emit("status",str(e))
                 if cmd=="connect":
                     self.disconnect(); self.emit("disconnected",str(e))
+                elif cmd in ("audio_read","audio_set"): self.emit("audio_error",str(e))
             finally:
-                if cmd in ("tune","scan","capture","record"): self.emit("busy",False)
+                if cmd in ("tune","scan","capture","record","audio_read","audio_set"): self.emit("busy",False)
         self.disconnect()
 
 LAB_ANTENNAS=("Original MLA-30+","Long wire / water pipe","Long wire / counterpoise")
@@ -1094,21 +1134,115 @@ def sample_browser(root):
     refresh()
 
 
+def configure_dark_theme(root,style,panel,fg,accent):
+    style.theme_use("clam")
+    field="#101a16"; selected="#42654d"; disabled="#26302a"; muted="#9eb2a5"
+    style.configure(".",background=panel,foreground=fg,fieldbackground=field,font=("Segoe UI",10))
+    for name in ("TCombobox","TEntry"):
+        style.configure(name,foreground=fg,fieldbackground=field,background=panel,
+                        selectbackground=selected,selectforeground="#ffffff",
+                        insertcolor=fg,bordercolor="#52715c",lightcolor=panel,darkcolor=panel)
+        style.map(name,foreground=[("disabled",muted),("readonly",fg),("focus",fg),("!disabled",fg)],
+                  fieldbackground=[("disabled",disabled),("readonly",field),("focus",field),("!disabled",field)],
+                  background=[("disabled",disabled),("pressed",selected),("active","#385544"),("!disabled",panel)],
+                  selectbackground=[("!disabled",selected)],selectforeground=[("!disabled","#ffffff")])
+    style.configure("TCombobox",arrowcolor=fg,padding=3)
+    style.map("TCombobox",arrowcolor=[("disabled",muted),("!disabled",fg)])
+    for key,value in {"background":field,"foreground":fg,"selectBackground":selected,
+                      "selectForeground":"#ffffff","font":"{Segoe UI} 10"}.items():
+        root.option_add("*TCombobox*Listbox."+key,value)
+    style.configure("TButton",padding=7)
+    style.map("TButton",background=[("disabled",disabled),("active","#385544")],
+              foreground=[("disabled",muted),("!disabled",fg)])
+    style.configure("Treeview",background=field,fieldbackground=field,foreground=fg,rowheight=25)
+    style.configure("Treeview.Heading",background=panel,foreground=accent)
+    style.map("Treeview",background=[("selected",selected)],foreground=[("selected","#ffffff")])
+
+
+class AudioPanel:
+    def __init__(self,root,request,ready):
+        import tkinter as tk
+        from tkinter import ttk
+        self.win=tk.Toplevel(root); self.win.title("Signal Hunter • Audio / device status")
+        self.win.transient(root); self.win.geometry("720x650")
+        self.request=request; self.ready=ready; self.live={}; self.buttons={}
+        frame=ttk.Frame(self.win,padding=12); frame.pack(fill="both",expand=True)
+        ttk.Label(frame,text="Audio chain controls",font=("Segoe UI",15,"bold")).grid(row=0,column=0,columnspan=3,sticky="w")
+        ttk.Label(frame,text="Read current settings first. Apply one control at a time. No RF gain, notch or Bias-T writes.",
+                  wraplength=620).grid(row=1,column=0,columnspan=3,sticky="w",pady=6)
+        ttk.Label(frame,text="Control").grid(row=2,column=0,sticky="w")
+        ttk.Label(frame,text="Last receiver readback").grid(row=2,column=1,sticky="w")
+        self.values={}
+        self.volume=tk.StringVar()
+        for row,(key,(title,kind)) in enumerate(AUDIO_CONTROLS.items(),3):
+            ttk.Label(frame,text=title).grid(row=row,column=0,sticky="w",pady=3)
+            value=tk.StringVar(value="Not read"); self.values[key]=value
+            ttk.Label(frame,textvariable=value).grid(row=row,column=1,sticky="w",padx=12)
+            if kind=="percent":
+                holder=ttk.Frame(frame); holder.grid(row=row,column=2,sticky="w")
+                self.entry=ttk.Entry(holder,textvariable=self.volume,width=6); self.entry.pack(side="left")
+                b=ttk.Button(holder,text="Apply",command=lambda:self.apply("audio_volume_percent",self.volume.get()))
+                b.pack(side="left",padx=4)
+            else:
+                b=ttk.Button(frame,text="Toggle",command=lambda k=key:self.toggle(k))
+                b.grid(row=row,column=2,sticky="w")
+            self.buttons[key]=b
+        row=3+len(AUDIO_CONTROLS)
+        for key,title in AUDIO_READ_ONLY.items():
+            value=tk.StringVar(value="Not read"); self.values[key]=value
+            ttk.Label(frame,text=title).grid(row=row,column=0,sticky="w",pady=2)
+            ttk.Label(frame,textvariable=value).grid(row=row,column=1,sticky="w",padx=12); row+=1
+        self.refresh_button=ttk.Button(frame,text="Read / refresh",command=self.read); self.refresh_button.grid(row=row,column=0,sticky="w",pady=7)
+        self.message=tk.StringVar(value="Read current SDRconnect settings.")
+        ttk.Label(frame,textvariable=self.message,wraplength=620).grid(row=row+1,column=0,columnspan=3,sticky="w")
+        ttk.Label(frame,text="For RF overload, open SDRconnect Device Settings: RF gain, IF AGC / IF gain, Bias-T, DAB/RF notch and PPM are hardware-side controls. This window controls audio only. Lower playback volume before comparing limiter on/off. Refresh after changing settings in SDRconnect.",
+                  wraplength=620).grid(row=row+2,column=0,columnspan=3,sticky="w",pady=8)
+        frame.columnconfigure(0,weight=1)
+        self.sync()
+    def sync(self):
+        ok=self.ready()
+        for key,b in self.buttons.items():
+            b.configure(state="normal" if ok and self.live.get(key) is not None else "disabled")
+            if AUDIO_CONTROLS[key][1]=="bool":
+                b.configure(text={"true":"Set Off","false":"Set On"}.get(self.live.get(key),"Set"))
+        self.entry.configure(state="normal" if ok and self.live.get("audio_volume_percent") is not None else "disabled")
+        self.refresh_button.configure(state="normal" if ok else "disabled")
+    def read(self):
+        if self.ready():
+            self.message.set("Reading receiver…")
+            self.request("audio_read",None)
+    def apply(self,key,value):
+        if not self.ready() or self.live.get(key) is None: return
+        try: value=audio_value(key,value)
+        except ValueError as exc: self.message.set(str(exc)); return
+        self.message.set("Applying one requested setting…")
+        self.request("audio_set",(key,value))
+    def toggle(self,key):
+        if self.live.get(key) in ("true","false"):
+            self.apply(key,"false" if self.live[key]=="true" else "true")
+    def update(self,values):
+        self.live.update(values)
+        for key,value in values.items():
+            self.values[key].set("Unavailable" if value is None else {"true":"On","false":"Off"}.get(value,value))
+        if "audio_volume_percent" in values: self.volume.set(values["audio_volume_percent"] or "")
+        self.sync()
+    def invalidate(self,message):
+        self.update({k:None for k in self.values})
+        self.message.set(message)
+
+
 def run_gui(url):
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
-    root=tk.Tk(); root.title("TROLLfx // SIGNAL HUNTER 0.6.1")
+    root=tk.Tk(); root.title("TROLLfx // SIGNAL HUNTER 0.6.2")
     root.geometry("1380x900"); root.minsize(800,600)
     bg="#17211e"; panel="#22312b"; fg="#d5e5c6"; accent="#b5e48b"; dim="#91a999"
     root.configure(bg=bg)
-    style=ttk.Style(root); style.theme_use("clam")
-    style.configure(".",background=panel,foreground=fg,fieldbackground="#101a16",font=("Segoe UI",10))
-    style.configure("TButton",padding=7); style.map("TButton",background=[("active","#385544"),("disabled","#26302a")])
-    style.configure("Treeview",background="#101a16",fieldbackground="#101a16",foreground=fg,rowheight=25)
-    style.configure("Treeview.Heading",background=panel,foreground=accent)
+    style=ttk.Style(root); configure_dark_theme(root,style,panel,fg,accent)
     cmds,events=queue.Queue(),queue.Queue()
     worker=Worker(cmds,events); worker.start()
     connected=False; busy=False; closing=False; last_sample=None; recording=False
+    audio_panel=None
     rows=[]; trace=deque(maxlen=120)
     try: journal=Journal(DB_PATH)
     except Exception as exc:
@@ -1128,9 +1262,26 @@ def run_gui(url):
     def label(parent,text,size=10,color=fg):
         return tk.Label(parent,text=text,font=("Segoe UI",size),bg=bg,fg=color)
     header=tk.Frame(root,bg=bg); header.pack(fill="x",padx=16,pady=(12,4))
-    label(header,"TROLLfx  /  SIGNAL HUNTER 0.6.1",21,accent).pack(side="left")
+    label(header,"TROLLfx  /  SIGNAL HUNTER 0.6.2",21,accent).pack(side="left")
     conn=ttk.Button(header,text="Connect",command=lambda: cmds.put(("connect",endpoint.get().strip())))
     conn.pack(side="right"); ttk.Entry(header,textvariable=endpoint,width=26).pack(side="right",padx=6)
+    toolsbar=tk.Frame(root,bg=bg); toolsbar.pack(fill="x",padx=16)
+    pinned=tk.BooleanVar(value=False)
+    def live_audio(): return audio_panel is not None and audio_panel.win.winfo_exists()
+    def float_window():
+        root.attributes("-topmost",pinned.get())
+        if live_audio(): audio_panel.win.attributes("-topmost",pinned.get())
+    ttk.Checkbutton(toolsbar,text="Always on top",variable=pinned,command=float_window).pack(side="left")
+    def audio_request(cmd,args):
+        if connected and not busy and not closing:
+            setbusy(True); cmds.put((cmd,args))
+    def open_audio():
+        nonlocal audio_panel
+        if live_audio(): audio_panel.win.lift(); return
+        audio_panel=AudioPanel(root,audio_request,lambda:connected and not busy and not closing)
+        audio_panel.win.attributes("-topmost",pinned.get())
+        if connected and not busy and not closing: audio_panel.read()
+    ttk.Button(toolsbar,text="Audio / device status",command=open_audio).pack(side="left",padx=6)
     meter=tk.Frame(root,bg=bg); meter.pack(fill="x",padx=16,pady=6)
     for title,var in [("TUNED MHz",freq),("POWER (API dB)",power),("SNR (dB)",snr)]:
         frame=tk.Frame(meter,bg=panel,padx=15,pady=9); frame.pack(side="left",expand=True,fill="both",padx=3)
@@ -1141,7 +1292,7 @@ def run_gui(url):
     armed=False
     trigger=threading.Event()
     left_only=tk.BooleanVar(value=False)
-    threshold=tk.StringVar(value="Off")
+    trigger_threshold=tk.StringVar(value="Off")
 
     def toggle_record(arm=False):
         nonlocal recording,armed
@@ -1162,12 +1313,12 @@ def run_gui(url):
             armed=arm
             setbusy(True)
             rec_status.set("Waiting for SDRconnect audio…")
-            db=float(threshold.get()) if arm and threshold.get()!="Off" else None
+            db=float(trigger_threshold.get()) if arm and trigger_threshold.get()!="Off" else None
             cmds.put(("record",(setup_name(),rec_layout.get(),trigger if arm else None,db,left_only.get())))
     rec_btn=ttk.Button(recbar,text="● Record audio",command=toggle_record); rec_btn.pack(side="left")
     arm_btn=ttk.Button(recbar,text="Arm 10s",command=lambda:toggle_record(True)); arm_btn.pack(side="left")
     ttk.Label(recbar,text="SNR dB").pack(side="left",padx=4)
-    gate=ttk.Combobox(recbar,textvariable=threshold,values=("Off",3,6,9,12,15,20,25,30),width=4,state="readonly")
+    gate=ttk.Combobox(recbar,textvariable=trigger_threshold,values=("Off",3,6,9,12,15,20,25,30),width=4,state="readonly")
     gate.pack(side="left")
     mono_btn=ttk.Checkbutton(recbar,text="Save L mono",variable=left_only)
     mono_btn.pack(side="left",padx=4)
@@ -1205,6 +1356,7 @@ def run_gui(url):
         antenna_box.configure(state="disabled" if busy else "readonly")
         group_box.configure(state="disabled" if busy else "readonly")
         setup_entry.configure(state="disabled" if busy else "normal")
+        if live_audio(): audio_panel.sync()
     def tune(p):
         if connected and not busy: setbusy(True); cmds.put(("tune",p))
     def manual():
@@ -1460,7 +1612,7 @@ def run_gui(url):
     label(right,"Local log: "+str(DB_PATH),9,dim).pack(anchor="w")
     # Reserve visible status area at the top, not below a growing table.
     tk.Label(root,textvariable=status,bg=panel,fg=fg,anchor="w",wraplength=1000,padx=12,pady=8).pack(fill="x",before=meter,padx=16)
-    label(root,"Before scanning: deselect active SDRconnect Bands button (unframe) • no gain/Bias-T writes • AIS/ADS-B RF only",9,dim).pack(anchor="w",padx=16)
+    label(root,"Before scanning: deselect active SDRconnect Bands button (unframe) • no automatic RF gain/Bias-T writes • AIS/ADS-B RF only",9,dim).pack(anchor="w",padx=16)
     setbusy(False)
     def pump():
         nonlocal connected,last_sample,busy,armed
@@ -1470,11 +1622,13 @@ def run_gui(url):
             kind,*a=ev
             if kind=="connected":
                 connected=True; state,started,control=a
+                if live_audio(): audio_panel.invalidate("Connected; read current settings.")
                 status.set("Connected • "+("receiver ready" if started and control else "start receiver / check control in SDRconnect"))
                 setbusy(False)
                 if lab_window and lab_window.win.winfo_exists(): lab_window.refresh()
             elif kind=="disconnected":
                 connected=False; last_sample=None; freq.set("—"); power.set("—"); snr.set("—"); trace.clear(); chart(); status.set(a[0]); setbusy(False)
+                if live_audio(): audio_panel.invalidate("Disconnected.")
             elif kind=="status":
                 status.set(a[0])
                 if recording: rec_status.set(a[0])
@@ -1482,6 +1636,14 @@ def run_gui(url):
             elif kind=="busy":
                 setbusy(a[0])
                 if lab_window and lab_window.win.winfo_exists(): lab_window.refresh()
+            elif kind=="audio_state":
+                if live_audio():
+                    audio_panel.update(a[0]); audio_panel.message.set("Readback refreshed. Unavailable = unsupported or no response.")
+            elif kind=="audio_changed":
+                if live_audio():
+                    key,actual=a; audio_panel.update({key:actual}); audio_panel.message.set("Verified receiver readback: "+AUDIO_CONTROLS[key][0]+" = "+actual)
+            elif kind=="audio_error":
+                if live_audio(): audio_panel.invalidate("Change/read not verified: "+a[0]+"; refresh before retrying.")
             elif kind=="row":
                 addrow(a[0])
                 if lab_window and lab_window.win.winfo_exists() and a[0][13].startswith("Lab:"): lab_window.refresh()
@@ -1731,7 +1893,21 @@ def self_test():
         assert done[-1][4] is False and "Lab requires exact filter" in done[-1][5], done[-1]
         assert r.state()==before
         assert all(m["property"] in TUNE_KEYS for m in requests if m["event_type"]=="set_property")
+        data.update(audio_volume_percent="35",audio_limiters="true",agc_enable="true")
+        n=len(requests)
+        settings=r.audio_settings()
+        assert settings["audio_volume_percent"]=="35" and settings["audio_limiters"]=="true"
+        assert settings["squelch_enable"] is None and all(m["event_type"]=="get_property" for m in requests[n:])
+        n=len(requests)
+        assert r.set_audio("audio_volume_percent",25)=="25"
+        assert r.set_audio("audio_limiters","false")=="false"
+        for key,value in (("lna_state","0"),("audio_volume_percent",101),("audio_volume_percent",2.5),("agc_enable","maybe"),("squelch_enable","true")):
+            try: r.set_audio(key,value); raise AssertionError("Unsafe or unsupported write accepted")
+            except ValueError: pass
+        assert [m["property"] for m in requests[n:] if m["event_type"]=="set_property"]==["audio_volume_percent","audio_limiters"]
+        assert r.state()==before
         r.close(); server.shutdown()
+        print("PASS: audio readback and explicit allowlisted writes; unsupported fields, out-of-range volume and RF writes rejected.")
     assert len(select("40m / 20m"))==5 and len(select("Time signals"))==5
     assert number("NaN") is None and number("--") is None
     assert dwell_for(PRESETS[2],5)==65 and dwell_for(PRESETS[7],5)==32
