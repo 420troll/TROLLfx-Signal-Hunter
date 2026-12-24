@@ -1,6 +1,21 @@
-# TROLLfx Signal Hunter 0.6.2 — Sample Hunter + Antenna Lab
+# TROLLfx Signal Hunter 0.6.3 alpha — Sample Hunter + Antenna Lab + Gain Lab
 
 Receive-only SDRconnect companion (RSP1A). Retains the prior signal hunter, frequency library, discovery scans, live SNR graph, and SQLite history. Tested against a local simulated SDRconnect WebSocket; physical radio and Windows GUI acceptance are still required.
+
+## Gain Lab alpha (0.6.3)
+
+Open **GAIN LAB** from the main toolbar. It can float over SDRconnect when Always on top is enabled. This is a manual read-only receiver experiment; SDRplay's documented API does not expose RF/IF gain setters.
+
+1. Tune a stable AM or other signal and select your current antenna and setup in the main window. Keep the antenna, frequency, demodulation, bandwidth, sample rate, and other settings unchanged. For shortwave, fading can be substantial.
+2. Select one test control: RF gain, IF gain / IF AGC, RF notch, DAB notch, audio AGC, or audio limiter. Enter its actual displayed setting as a label. Mark SDRconnect's visible overload status **No**, **Yes**, or **Unknown**; this is a manual observation, not an API overload detector. Optional notes can include other hardware settings and audible distortion.
+3. Capture the baseline (15 seconds default, 5–120 selectable). Its frequency and available receiver readbacks are captured automatically. Then change only the selected control in SDRconnect and measure a second trial using its new label. Do not change anything during measurement. Repeat the original label and actual A setting after B to estimate fading; the summary shows A-repeat drift.
+4. Compare median SNR, delta against baseline, and API received power. A rise in power alone does not establish improved reception. The chart switches between SNR and power (power uses an offset vertical axis). The table retains all trials; the chart shows A and the last seven when there are more than eight. The highest measured SNR among trials marked no overload is highlighted in the summary, not automatically applied. Audio control tests evaluate reported RF metrics, not perceived loudness or audio quality. Use notes for those.
+5. Completed trials are saved to **~/TROLLfx_Signal_Hunter/gain_lab/<session>.json** with raw sampled readings, settings, optional metadata, and best observed overload-free setting label. New session resets the baseline but preserves prior files; closing the panel hides it until reopened. A new app launch starts a new session; old JSON files remain available for analysis.
+
+Trials are rejected if observed tuning or context changes between baseline and trial (except the intended test control), or between capture start and end, or if frequency changes during sampling. The sample-rate readback is mandatory; unsupported optional settings remain unknown, not off. The manual gain/overload labels and unexposed settings cannot be verified. A change and immediate reversal between observations may be missed. Cancelled or invalid captures are not added to the results. No device or audio settings are written by the Gain Lab itself, and your manual adjustments remain in place. Comparison ranking is descriptive, not calibrated or a guarantee of best performance.
+
+### Windows acceptance
+With a stable station and SDRconnect connected, open Gain Lab, enable Always on top, record A and B while adjusting RF gain manually, then return to A. Confirm labels stay readable, readbacks are matched, the SNR delta is sensible, and JSON is written locally. Retune or change the filter and confirm the next capture is refused. Cancel a capture and confirm no row is added. Keep Bias-T, PPM, and other controls untouched. No tests on actual hardware have been performed by the developer.
 
 ## Audio / device status and visibility (0.6.2)
 
