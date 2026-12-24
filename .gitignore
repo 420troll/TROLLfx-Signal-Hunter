@@ -1,0 +1,21 @@
+# Python / local environment
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+# Receiver logs, snapshots and local data
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.csv
+*.log
+SDR_diagnostics*.json
+SDR_*_trace.json
+live-test-*.json
+tunesnap.json
+measurements/
+logs/
+exports/
