@@ -1,4 +1,4 @@
-# TROLLfx Signal Hunter 0.5.1 — Antenna Lab + Audio Capture
+# TROLLfx Signal Hunter 0.6.0 — Sample Hunter + Antenna Lab
 
 Receive-only SDRconnect companion (RSP1A). Retains the prior signal hunter, frequency library, discovery scans, live SNR graph, and SQLite history. Tested against a local simulated SDRconnect WebSocket; physical radio and Windows GUI acceptance are still required.
 
@@ -18,13 +18,28 @@ py TROLLfx_Signal_Hunter_V5.py
 ```
 Close earlier Signal Hunter versions; keep SDRconnect running with its WebSocket server on ws://127.0.0.1:5454. In SDRconnect deselect the active Bands button (unframe) before cross-band scans. Start the receiver. Click Connect, then ANTENNA LAB.
 
+## Sample Hunter 0.6
+
+The original V5 Python filename stays in place for existing launchers. Close 0.5.1 before starting this version.
+
+1. Tune first. Choose **Auto** for the incoming stream. For a verified dual-mono stereo source, tick **Save L mono** to halve WAV storage. This discards the right channel, including any unique audio there. Selecting Mono as the input for a stereo stream would change playback speed.
+2. Click **Arm 10s**. After layout detection the meter shows the available history. Only RAM is used for pending audio. Wait for the full ten seconds if you need them. **Cancel arm** or Stop discards uncommitted history. Tuning and scanning are locked during this session.
+3. Click **Capture now** and continue listening. **Stop recording** finalizes the buffered audio plus everything since capture. During Auto detection, a request waits for a reliable layout. External retunes interrupt the session.
+4. Optional one-shot trigger — before arming, select an SNR in dB. The first reported SNR at or above the threshold starts saving, even if already high. Checking is roughly once a second. Short bursts can be missed. Missing SNR never triggers. Capture now still works. Stop manually. The 30-minute safety limit counts from arming. Off is the default.
+5. **Samples** lists local WAVs. Select one to preview a peak waveform scaled to that file. Left-click start and right-click end or enter seconds. **Play WAV** opens the whole selected file in the system player. **Save copy** exports the selection with optional −1 dBFS peak normalization and a separate edit JSON. Refresh after a new recording. Normalization also raises background noise.
+
+Capture metadata distinguishes input and saved channels, session start, estimated audio start, commit time, trigger and pre-roll frames. Reported RF medians cover the whole session including arming. Filename time is UTC. Keep WAVs and JSON local.
+
+### Windows acceptance
+At a stable authorized non-musical source, compare a direct recording with a fully armed capture. Confirm 480000 pre-roll frames after ten seconds, realistic duration, left-only playback speed, clean cancellation, trigger behavior, edited duration and unchanged receiver readbacks. Test with a short clip first. The local self-test uses simulated PCM and does not validate the Windows interface or live hardware.
+
 ## Record radio audio
 - Connect and tune the receiver; select the actual antenna/setup. Click **Record audio**. Click **Stop recording** to finalize the WAV. Use **Open recordings** to view the local folder.
 - Receives SDRconnect's documented binary type-1 signed 16-bit PCM stream at 48 kHz directly over the existing WebSocket. No microphone, virtual audio cable or extra dependencies. [API documentation](https://www.sdrplay.com/docs/SDRconnect_WebSocket_API.pdf).
 - Auto detects mono/stereo from incoming byte rate (allow at least 3–5 seconds); the API does not explicitly declare channel count. Choose Mono or Stereo manually for short clips if you know the stream layout. If playback is too fast/slow or channels sound wrong, retry using the other layout. Auto detection can fail on delayed or irregular streams rather than saving an ambiguous WAV.
 - Saves under `~/TROLLfx_Signal_Hunter/recordings/`. Each WAV has a JSON sidecar with UTC, antenna, actual frequency/mode/filter, median reported signal/SNR, duration and stop reason. Record only audio you are authorized to capture.
-- No recordings are automatic. Manual tuner and scan buttons are disabled while recording. External retunes/errors stop the capture; any finalized partial audio is marked as interrupted, with transition audio possible. Recording is capped at 30 minutes. No change to gain, Bias-T, hardware notch, memories, SDRconnect's own recording settings or audio volume.
-- File format, stream commands, and capture lifecycle are tested with synthetic silent PCM on a local mock server; actual SDRconnect audio format and playback still need validation.
+- Recording requires Record audio or explicit arming. Manual tuner and scan buttons are disabled while recording. External retunes/errors stop the capture; any finalized partial audio is marked as interrupted, with transition audio possible. Recording is capped at 30 minutes. No change to gain, Bias-T, hardware notch, memories, SDRconnect's own recording settings or audio volume.
+- File format, stream commands, and capture lifecycle are tested with synthetic test PCM on a local mock server; actual SDRconnect audio format and playback still need validation.
 
 ## Experiment
 1. Select Reference (11 target channels, about 5.2 min minimum per pass at 5 s dwell; timing excludes tuning/API overhead) or 40m + 20m survey (73 target channels, ~12.4 min minimum). Reference includes 5/10/15 MHz time signals, 40m and 20m FT8 and activity candidates. FT8 and WWV have extended dwell.
