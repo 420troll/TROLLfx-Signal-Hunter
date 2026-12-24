@@ -19,3 +19,10 @@ tunesnap.json
 measurements/
 logs/
 exports/
+
+# Audio captures and sidecars (local only)
+recordings/
+*.wav
+*.wav.part
+*.flac
+*.mp3

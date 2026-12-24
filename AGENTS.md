@@ -8,3 +8,5 @@
 - Never publish local reception logs, user-specific settings, traces, credentials or measurements. Keep generated data outside the repository.
 - Keep antenna comparisons matched by frequency, demodulator, bandwidth and observed receiver settings. Label unverified conditions, fading and noise proxies honestly.
 - See README.md for the antenna test plan and hardware acceptance steps.
+
+- Audio capture is user-triggered only, via audio_stream_enable; no native SDRconnect recording state changes. Keep WAV files and JSON sidecars local. Verify actual 48 kHz playback and channel layout on live hardware before considering capture validated. Do not publish live audio.

@@ -1,4 +1,4 @@
-"""TROLLfx Signal Hunter 0.5.0 — SDRconnect companion, receive only.
+"""TROLLfx Signal Hunter 0.5.1 — SDRconnect companion, receive only.
 Windows: py -m pip install "websockets>=15,<17"
 Run: py TROLLfx_Signal_Hunter_V5.py
 Protocol: https://sdrplay.com/websocket-api/
@@ -133,6 +133,7 @@ class Radio:
     def __init__(self, url, trace=None):
         from websockets.sync.client import connect
         self.trace=trace
+        self.observer=None
         self.ws=connect(url,open_timeout=4,close_timeout=1,proxy=None,compression=None)
     def close(self): self.ws.close()
     def send(self,event,prop="",value=""):
@@ -146,6 +147,7 @@ class Radio:
             left=deadline-time.monotonic()
             if left<=0: raise TimeoutError("No response: "+prop)
             raw=self.ws.recv(timeout=left)
+            if self.observer is not None: self.observer(raw)
             if not isinstance(raw,str): continue
             try: m=json.loads(raw)
             except ValueError: continue
@@ -317,6 +319,153 @@ def axis_bounds(values,minimum_span=10):
     step=10**math.floor(math.log10(span/4))
     return (math.floor((mid-span*.58)/step)*step,math.ceil((mid+span*.58)/step)*step)
 
+RECORD_DIR=DB_PATH.parent/"recordings"
+AUDIO_RATE=48000
+MAX_RECORD_SECONDS=1800
+
+def pcm_audio_frame(raw):
+    """SDRconnect binary type 1: two-byte LE identifier followed by signed PCM16."""
+    if not isinstance(raw,bytes) or len(raw)<2 or int.from_bytes(raw[:2],"little")!=1:
+        return None
+    payload=raw[2:]
+    if len(payload)%2: raise ValueError("Malformed PCM16 audio frame")
+    return payload
+
+def detect_audio_channels(byte_count,elapsed):
+    # Channel count is not specified by the published protocol; use measured
+    # byte rate, and refuse ambiguous streams instead of mislabelling a WAV.
+    if elapsed<2: return None
+    ratio=byte_count/(elapsed*AUDIO_RATE*2)
+    candidates=[n for n in (1,2) if abs(ratio-n)<=n*.17]
+    return candidates[0] if len(candidates)==1 else None
+
+def record_audio(radio,antenna,layout,cancel,emit,directory=RECORD_DIR,max_seconds=MAX_RECORD_SECONDS):
+    import os, re, wave
+    directory=Path(directory)
+    if not truth(radio.get("started")): raise RuntimeError("Start the receiver in SDRconnect before recording.")
+    state=radio.state()
+    freq=number(state["device_vfo_frequency"])
+    bw=number(state["filter_bandwidth"])
+    if not freq or not bw or state["demodulator"] not in MODES:
+        raise RuntimeError("Cannot verify receiver frequency, mode or filter.")
+    f,p,s=radio.sample()
+    if f!=freq: raise RuntimeError("Receiver retuned before recording; try again.")
+    directory.mkdir(parents=True,exist_ok=True)
+    stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    label=re.sub(r"[^A-Za-z0-9_-]+","_",antenna).strip("_")[:45] or "antenna"
+    base=directory/f"{stamp}_{int(freq)}Hz_{state['demodulator']}_{label}_{uuid.uuid4().hex[:6]}"
+    wavpath=base.with_suffix(".wav"); part=base.with_suffix(".wav.part"); jsonpath=base.with_suffix(".json")
+    started=utc(); t0=time.monotonic(); last_packet=t0
+    first_packet=None; first_size=0; received=0; frames=0; writer=None; stream_file=None
+    channels={"Auto":None,"Mono":1,"Stereo":2}[layout]
+    buffered=bytearray(); error=None; reason="stopped_by_user"; stream_requested=False
+    snrs=[s] if s is not None else []; powers=[p] if p is not None else []
+    stream_stopped=False
+    def write_pcm(data):
+        nonlocal frames
+        # Split only on complete interleaved sample frames; normally packets are aligned.
+        if len(data)%(channels*2): raise RuntimeError("Audio packet is not aligned for the selected channel count.")
+        remaining=max(0,int(max_seconds*AUDIO_RATE)-frames)
+        data=data[:remaining*channels*2]
+        writer.writeframesraw(data); frames+=len(data)//(channels*2)
+    def begin_writer():
+        nonlocal writer,stream_file
+        stream_file=open(part,"xb")
+        writer=wave.open(stream_file,"wb"); writer.setnchannels(channels)
+        writer.setsampwidth(2); writer.setframerate(AUDIO_RATE)
+        if buffered: write_pcm(buffered); buffered.clear()
+    def observe(raw):
+        nonlocal first_packet,first_size,last_packet,received,channels
+        if isinstance(raw,str):
+            try: m=json.loads(raw)
+            except ValueError: return
+            k=m.get("property")
+            if m.get("event_type") in ("property_changed","get_property_response"):
+                if k in state and not same(state[k],m.get("value")):
+                    raise RuntimeError("Receiver tuning changed; saved capture may contain transition audio.")
+                if k=="started" and not truth(m.get("value")):
+                    raise RuntimeError("Receiver stopped streaming.")
+            return
+        payload=pcm_audio_frame(raw)
+        if not payload: return
+        now=time.monotonic(); last_packet=now
+        if first_packet is None: first_packet=now; first_size=len(payload)
+        received+=len(payload)
+        if writer is not None: write_pcm(payload)
+        else:
+            buffered.extend(payload)
+            if channels is None:
+                channels=detect_audio_channels(received-first_size,now-first_packet) if now-first_packet>=3 else None
+            if channels is not None: begin_writer()
+            elif len(buffered)>2_000_000 or now-first_packet>8:
+                raise RuntimeError("Audio channel layout could not be detected. Select Mono or Stereo explicitly and retry.")
+    try:
+        # Use the existing sole receiver connection. No native recording command,
+        # no hardware writes, and only one reader for interleaved JSON/PCM.
+        radio.observer=observe
+        if cancel.is_set(): return
+        stream_requested=True
+        radio.send("audio_stream_enable",value="true")
+        next_poll=t0+1
+        while not cancel.is_set():
+            now=time.monotonic()
+            if now-t0>=max_seconds:
+                reason="duration_limit"; break
+            if now-last_packet>5: raise TimeoutError("No demodulated audio packets for five seconds.")
+            if now>=next_poll:
+                # Radio.get forwards every packet to observe, even while waiting for JSON.
+                f,p,s=radio.sample()
+                if f!=freq: raise RuntimeError("VFO changed during recording.")
+                if not truth(radio.get("started")): raise RuntimeError("Receiver stopped.")
+                for k in ("demodulator","filter_bandwidth","device_center_frequency"):
+                    if not same(radio.get(k),state[k]): raise RuntimeError("Receiver settings changed.")
+                if p is not None: powers.append(p)
+                if s is not None: snrs.append(s)
+                emit("sample",f,p,s)
+                emit("record_progress",frames/AUDIO_RATE if writer else 0,channels,received)
+                next_poll=time.monotonic()+1
+            try: raw=radio.ws.recv(timeout=.2)
+            except TimeoutError: continue
+            observe(raw)
+    except Exception as exc:
+        error=str(exc); reason="interrupted"
+    finally:
+        radio.observer=None
+        if stream_requested:
+            try:
+                radio.send("audio_stream_enable",value="false"); stream_stopped=True
+            except Exception as exc:
+                error=(error+"; " if error else "")+"Could not disable audio stream: "+str(exc)
+        # An entirely empty/undetermined capture is not a successful audio file.
+        if writer is None and buffered and channels is not None:
+            try: begin_writer()
+            except Exception as exc: error=(error+"; " if error else "")+str(exc)
+        finalized=False
+        if writer is not None:
+            try: writer.close(); finalized=True
+            except Exception as exc: error=(error+"; " if error else "")+"WAV finalization failed: "+str(exc)
+        if stream_file is not None:
+            try: stream_file.close()
+            except Exception as exc: finalized=False; error=(error+"; " if error else "")+str(exc)
+        if frames and finalized:
+            os.replace(part,wavpath)
+            meta={"utc_started":started,"utc_finished":utc(),"antenna":antenna,
+                  "receiver":state,"sample_rate_hz":AUDIO_RATE,"sample_width_bits":16,
+                  "channels":channels,"layout_selection":layout,"frames":frames,
+                  "duration_seconds":frames/AUDIO_RATE,"median_snr_db":median(snrs),
+                  "median_power_api_db":median(powers),"stop_reason":reason,
+                  "error":error,"audio_disable_sent":stream_stopped,"wav":wavpath.name}
+            with jsonpath.open("x",encoding="utf-8") as fh: json.dump(meta,fh,indent=2)
+            emit("record_saved",str(wavpath),meta)
+        else:
+            if part.exists() and finalized and not frames: part.unlink()
+            emit("status","No WAV saved. "+(error or "Recording stopped before audio layout could be established; try a longer capture or select Mono/Stereo."))
+        if not stream_stopped and stream_requested:
+            # Disconnecting an unconfirmed stream prevents idle polling from accumulating audio.
+            try: radio.close()
+            except Exception: pass
+
+
 class Worker(threading.Thread):
     def __init__(self, cmds, events):
         super().__init__(daemon=True)
@@ -426,12 +575,13 @@ class Worker(threading.Thread):
                     self.emit("status",f"Tuned {args.name} • {args.hz/1e6:.6f} MHz • {actual['filter_bandwidth']} Hz filter")
                 elif cmd=="scan": self.scan(*args)
                 elif cmd=="capture": self.capture(args)
+                elif cmd=="record": record_audio(self.radio,*args,self.cancel,self.emit)
             except Exception as e:
                 self.emit("status",str(e))
                 if cmd=="connect":
                     self.disconnect(); self.emit("disconnected",str(e))
             finally:
-                if cmd in ("tune","scan","capture"): self.emit("busy",False)
+                if cmd in ("tune","scan","capture","record"): self.emit("busy",False)
         self.disconnect()
 
 LAB_ANTENNAS=("Original MLA-30+","Long wire / water pipe","Long wire / counterpoise")
@@ -684,7 +834,7 @@ class AntennaLab:
 def run_gui(url):
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
-    root=tk.Tk(); root.title("TROLLfx // SIGNAL HUNTER 0.5.0")
+    root=tk.Tk(); root.title("TROLLfx // SIGNAL HUNTER 0.5.1")
     root.geometry("1380x900"); root.minsize(800,600)
     bg="#17211e"; panel="#22312b"; fg="#d5e5c6"; accent="#b5e48b"; dim="#91a999"
     root.configure(bg=bg)
@@ -695,7 +845,7 @@ def run_gui(url):
     style.configure("Treeview.Heading",background=panel,foreground=accent)
     cmds,events=queue.Queue(),queue.Queue()
     worker=Worker(cmds,events); worker.start()
-    connected=False; busy=False; closing=False; last_sample=None
+    connected=False; busy=False; closing=False; last_sample=None; recording=False
     rows=[]; trace=deque(maxlen=120)
     try: journal=Journal(DB_PATH)
     except Exception as exc:
@@ -715,7 +865,7 @@ def run_gui(url):
     def label(parent,text,size=10,color=fg):
         return tk.Label(parent,text=text,font=("Segoe UI",size),bg=bg,fg=color)
     header=tk.Frame(root,bg=bg); header.pack(fill="x",padx=16,pady=(12,4))
-    label(header,"TROLLfx  /  SIGNAL HUNTER 0.5.0",21,accent).pack(side="left")
+    label(header,"TROLLfx  /  SIGNAL HUNTER 0.5.1",21,accent).pack(side="left")
     conn=ttk.Button(header,text="Connect",command=lambda: cmds.put(("connect",endpoint.get().strip())))
     conn.pack(side="right"); ttk.Entry(header,textvariable=endpoint,width=26).pack(side="right",padx=6)
     meter=tk.Frame(root,bg=bg); meter.pack(fill="x",padx=16,pady=6)
@@ -723,14 +873,39 @@ def run_gui(url):
         frame=tk.Frame(meter,bg=panel,padx=15,pady=9); frame.pack(side="left",expand=True,fill="both",padx=3)
         tk.Label(frame,text=title,bg=panel,fg=dim).pack(anchor="w")
         tk.Label(frame,textvariable=var,bg=panel,fg=accent,font=("Consolas",26)).pack(anchor="w")
+    recbar=tk.Frame(root,bg=bg); recbar.pack(fill="x",padx=16,pady=(0,4))
+    rec_layout=tk.StringVar(value="Auto"); rec_status=tk.StringVar(value="WAV / 48 kHz · Auto needs ~3s; Mono/Stereo for short clips")
+    def toggle_record():
+        nonlocal recording
+        if recording:
+            worker.cancel.set(); rec_btn.configure(state="disabled"); rec_status.set("Finishing WAV…")
+        elif connected and not busy and not closing:
+            worker.cancel.clear(); recording=True; setbusy(True)
+            rec_status.set("Waiting for SDRconnect audio…")
+            cmds.put(("record",(setup_name(),rec_layout.get())))
+    rec_btn=ttk.Button(recbar,text="● Record audio",command=toggle_record); rec_btn.pack(side="left")
+    layout_box=ttk.Combobox(recbar,textvariable=rec_layout,values=("Auto","Mono","Stereo"),state="readonly",width=8); layout_box.pack(side="left",padx=5)
+    def open_recordings():
+        import os,sys,subprocess
+        try:
+            RECORD_DIR.mkdir(parents=True,exist_ok=True)
+            if sys.platform=="win32": os.startfile(str(RECORD_DIR))
+            elif sys.platform=="darwin": subprocess.Popen(["open",str(RECORD_DIR)])
+            else: subprocess.Popen(["xdg-open",str(RECORD_DIR)])
+        except Exception as exc: status.set(str(exc))
+    ttk.Button(recbar,text="Open recordings",command=open_recordings).pack(side="left",padx=5)
+    tk.Label(recbar,textvariable=rec_status,bg=bg,fg="#f4c46b").pack(side="left",padx=6)
     upper=tk.Frame(root,bg=bg); upper.pack(fill="x",padx=16,pady=4)
     label(upper,"Antenna").pack(side="left"); antenna_box=ttk.Combobox(upper,textvariable=antenna,width=26,values=tuple(PROFILES),state="readonly"); antenna_box.pack(side="left",padx=5)
     label(upper,"MHz").pack(side="left"); ttk.Entry(upper,textvariable=mhz,width=12).pack(side="left",padx=4)
     ttk.Combobox(upper,textvariable=mode,values=MODES,width=5,state="readonly").pack(side="left")
     label(upper,"Filter Hz").pack(side="left",padx=(6,0)); ttk.Entry(upper,textvariable=bw,width=7).pack(side="left",padx=4)
     def setbusy(v):
-        nonlocal busy
+        nonlocal busy,recording
         busy=v
+        if not v: recording=False
+        rec_btn.configure(text="Stop recording" if recording else "● Record audio",state="normal" if connected and (not busy or recording) else "disabled")
+        layout_box.configure(state="disabled" if busy else "readonly")
         for b in (tune_btn,preset_btn,scan_btn,save_btn,hunt_btn,overnight_btn): b.configure(state="normal" if connected and not busy else "disabled")
         stop_btn.configure(state="normal" if busy else "disabled")
         lab_btn.configure(state="disabled" if busy else "normal")
@@ -1010,6 +1185,7 @@ def run_gui(url):
                 connected=False; last_sample=None; freq.set("—"); power.set("—"); snr.set("—"); trace.clear(); chart(); status.set(a[0]); setbusy(False)
             elif kind=="status":
                 status.set(a[0])
+                if recording: rec_status.set(a[0])
                 if lab_window and lab_window.win.winfo_exists(): lab_window.status.set(a[0])
             elif kind=="busy":
                 setbusy(a[0])
@@ -1020,6 +1196,13 @@ def run_gui(url):
             elif kind=="lab_done":
                 if lab_window and lab_window.win.winfo_exists(): lab_window.finish(*a)
             elif kind=="summary": summary.set(f"Run {a[0]} • {a[1]} measurements • {a[2]} hits • {a[3]} cycle(s)")
+            elif kind=="record_progress":
+                sec,ch,size=a
+                rec_status.set(f"● REC  {int(sec)//60:02d}:{int(sec)%60:02d}   |   {ch or 'detecting'} ch   |   {size/1024:.0f} KiB")
+            elif kind=="record_saved":
+                path,meta=a
+                rec_status.set(f"Saved {meta['duration_seconds']:.1f}s • {Path(path).name}")
+                status.set(("Partial capture: "+str(meta["error"])+" • " if meta["error"] else "")+"WAV saved: "+path)
             elif kind=="sample":
                 f,p,s=a
                 if last_sample and last_sample[0]!=f: trace.clear()
@@ -1032,12 +1215,95 @@ def run_gui(url):
     def close():
         nonlocal closing
         if closing: return
-        closing=True; worker.cancel.set(); status.set("Closing; waiting for receiver restoration if scanning…")
+        closing=True; worker.cancel.set(); status.set("Closing; waiting for receiver restoration or WAV finalization…")
     root.protocol("WM_DELETE_WINDOW",close)
     root.after(100,pump); root.mainloop()
     worker.quit.set(); worker.join(timeout=2)
 
+def recording_self_test():
+    import tempfile, wave
+    from websockets.sync.server import serve
+    state=dict(zip(TUNE_KEYS,("5000000","5000000","AM","5000")))
+    state.update(started="true",signal_power="-90",signal_snr="11")
+    commands=[]
+    behavior={"channels":1,"retune":False,"quiet":False}
+    def handler(ws):
+        stop=threading.Event(); th=None
+        def stream():
+            began=time.monotonic()
+            while not stop.is_set():
+                try:
+                    # Synthetic silent PCM, not a captured station.
+                    ws.send(b"\x02\x00"+bytes(16))  # IQ frames must be ignored
+                    if not behavior["quiet"]:
+                        ws.send(b"\x01\x00"+bytes(4800*behavior["channels"]))
+                    if behavior["retune"] and time.monotonic()-began>.25:
+                        ws.send(json.dumps({"event_type":"property_changed","property":"device_vfo_frequency","value":"5000100"}))
+                        return
+                except Exception: return
+                stop.wait(.05)
+        try:
+            for raw in ws:
+                msg=json.loads(raw); commands.append(msg)
+                if msg["event_type"]=="audio_stream_enable":
+                    if msg["value"]=="true":
+                        stop.clear(); th=threading.Thread(target=stream,daemon=True); th.start()
+                    else:
+                        stop.set()
+                        if th: th.join(1)
+                elif msg["event_type"]=="get_property":
+                    k=msg["property"]
+                    ws.send(json.dumps({"event_type":"get_property_response","property":k,"value":state.get(k,"")}))
+                else: raise AssertionError("Unexpected write: "+str(msg))
+        finally:
+            stop.set()
+            if th: th.join(1)
+    assert pcm_audio_frame(b"\x02\x00"+bytes(4)) is None
+    assert pcm_audio_frame(b"\x01\x00"+bytes(4))==bytes(4)
+    try: pcm_audio_frame(b"\x01\x00\x00"); raise AssertionError("odd byte packet accepted")
+    except ValueError: pass
+    assert detect_audio_channels(288000,3)==1 and detect_audio_channels(576000,3)==2
+    assert detect_audio_channels(420000,3) is None
+    with tempfile.TemporaryDirectory() as d, serve(handler,"127.0.0.1",0) as server:
+        url=f"ws://127.0.0.1:{server.socket.getsockname()[1]}"
+        thread=threading.Thread(target=server.serve_forever,daemon=True); thread.start()
+        r=Radio(url); events=[]
+        def emit(*a): events.append(a)
+        try:
+            for layout,ch,limit in (("Auto",1,3.9),("Auto",2,3.9),("Mono",1,0.5)):
+                behavior["channels"]=ch
+                cancel=threading.Event(); events.clear()
+                if layout=="Mono":
+                    timer=threading.Timer(.4,cancel.set); timer.start()
+                record_audio(r,"TEST",layout,cancel,emit,Path(d),limit)
+                saved=[e for e in events if e[0]=="record_saved"]
+                assert len(saved)==1,events
+                _,path,meta=saved[0]
+                with wave.open(path,"rb") as wav:
+                    assert wav.getnchannels()==ch and wav.getsampwidth()==2 and wav.getframerate()==48000
+                    assert wav.getnframes()==meta["frames"]>0 and not any(wav.readframes(wav.getnframes()))
+                assert meta["error"] is None and meta["receiver"]["device_vfo_frequency"]=="5000000"
+                assert Path(path).with_suffix(".json").exists()
+                assert r.state()=={k:state[k] for k in TUNE_KEYS}
+            behavior.update(retune=True,channels=1)
+            events.clear(); record_audio(r,"TEST","Mono",threading.Event(),emit,Path(d),2)
+            saved=[e for e in events if e[0]=="record_saved"]
+            assert saved and "tuning changed" in saved[0][2]["error"],events
+            behavior.update(retune=False,quiet=True)
+            events.clear(); record_audio(r,"TEST","Mono",threading.Event(),emit,Path(d),.3)
+            assert not any(e[0]=="record_saved" for e in events)
+            assert not list(Path(d).glob("*.part"))
+            assert truth(r.get("started"))  # barrier: mock has processed last disable
+            stream_commands=[c["value"] for c in commands if c["event_type"]=="audio_stream_enable"]
+            assert stream_commands==["true","false"]*5,stream_commands
+            assert all(c["event_type"] in ("get_property","audio_stream_enable") for c in commands)
+        finally:
+            r.close(); server.shutdown()
+    print("PASS: real WebSocket audio mock, PCM16 frame validation, mono/stereo detection, WAV and metadata, stop/retune/no-audio handling, no receiver writes or unfinished files.")
+
+
 def self_test():
+    recording_self_test()
     from websockets.sync.server import serve
     data=dict(zip(TUNE_KEYS,("5000000","5000000","AM","5000")))
     data.update(started="true",can_control="true",signal_power="-91.2",signal_snr="10.4",device_sample_rate="10000000",lna_state="3")
