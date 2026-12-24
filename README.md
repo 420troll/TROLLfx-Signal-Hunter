@@ -1,6 +1,19 @@
-# TROLLfx Signal Hunter 0.6.1 — Sample Hunter + Antenna Lab
+# TROLLfx Signal Hunter 0.6.2 — Sample Hunter + Antenna Lab
 
 Receive-only SDRconnect companion (RSP1A). Retains the prior signal hunter, frequency library, discovery scans, live SNR graph, and SQLite history. Tested against a local simulated SDRconnect WebSocket; physical radio and Windows GUI acceptance are still required.
+
+## Audio / device status and visibility (0.6.2)
+
+- **Always on top** pins the main window (and the audio window if opened). Off by default; uncheck to return to ordinary window stacking.
+- Dark combobox text, fields, dropdown list, disabled/focus states and selection colors are specified explicitly instead of inheriting native colors. Windows visual acceptance is still needed.
+- **Audio / device status** reads current receiver settings, then enables supported playback controls. Click **Apply** for whole-number volume (0–100), or the explicit **Set On/Off** button for audio AGC, audio limiter, audio filters, squelch and noise reduction. Each action is checked against the server readback. Refresh after changing settings in SDRconnect. Unsupported/missing properties are marked unavailable; an unverified change is not claimed successful. Lower your playback volume before removing the limiter.
+- No settings are written on open, refresh, connect, tune, or automatic scan (other than existing tuning/recording operations). Audio changes are disabled during scans and recording, and persist in SDRconnect only when explicitly requested. The API has a documented sample-rate readback and audio controls but not documented hardware RF/IF gain, IF AGC, bias-T, RF/DAB notch or PPM setters. Optional LNA / RF-notch / DAB-notch readbacks from earlier code are marked undocumented; unavailable does not mean off. Adjust hardware controls in SDRconnect Device Settings itself.
+- The discovery hit threshold and pre-roll SNR trigger now have separate variables. Defaults are 8 dB and Off, respectively.
+
+### Gain listening experiment
+Use the same antenna and frequency, keep IF AGC at its existing setting initially, and set comfortable playback volume. Tune a weak station that stays on long enough to compare. If SDRconnect shows RF overload or you hear ghost signals, reduce RF gain gradually in Device Settings; watch whether SNR improves and false signals disappear. An audio limiter does not fix RF overload. Keep RF gain, notch, IF settings and other conditions fixed during antenna-comparison runs. On HF, test the broadcast notch only if strong AM/FM stations are causing overload; it can reject stations you actually want to hear. Don't change bias-T or PPM simply to improve signal strength.
+
+API: [official SDRconnect WebSocket API](https://www.sdrplay.com/docs/SDRconnect_WebSocket_API.pdf). The mock tests validate documented audio readbacks/writes and safe rejection, not physical receiver acceptance or Windows rendering.
 
 ## World radio and local nets (0.6.1)
 
