@@ -1,6 +1,10 @@
-# TROLLfx Signal Hunter 0.6.0 — Sample Hunter + Antenna Lab
+# TROLLfx Signal Hunter 0.6.1 — Sample Hunter + Antenna Lab
 
 Receive-only SDRconnect companion (RSP1A). Retains the prior signal hunter, frequency library, discovery scans, live SNR graph, and SQLite history. Tested against a local simulated SDRconnect WebSocket; physical radio and Windows GUI acceptance are still required.
+
+## World radio and local nets (0.6.1)
+
+Added 36 receive-only presets for independent shortwave, international broadcasters, Pacific HF weather, weather fax, Victoria repeaters and HF amateur nets. See [the Victoria listening guide](WORLD_RADIO.md) for frequencies, schedules, antenna choices and sources. The library contains listening candidates, not a live broadcast schedule or a decoder.
 
 ## Windows
 Clone once, then use `git pull` for updates.
