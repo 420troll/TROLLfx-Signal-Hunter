@@ -1,4 +1,4 @@
-"""TROLLfx Signal Hunter 0.6.0 — SDRconnect companion, receive only.
+"""TROLLfx Signal Hunter 0.6.1 — SDRconnect companion, receive only.
 Windows: py -m pip install "websockets>=15,<17"
 Run: py TROLLfx_Signal_Hunter_V5.py
 Protocol: https://sdrplay.com/websocket-api/
@@ -84,9 +84,69 @@ add_targets("Shortwave browse","AM",6000,1e6,[
     (7.35,"41m broadcast"),(9.6,"31m broadcast"),(11.9,"25m broadcast"),
     (13.7,"22m broadcast"),(15.4,"19m broadcast"),(17.7,"16m broadcast")
 ], "Starting points for exploring the band, not scheduled stations.")
-HF_GROUPS=("40m / 20m","Amateur HF","Time signals","AM DX","World shortwave","Shortwave browse")
+# B26 (winter 2026/27) broadcast and utility candidates; see WORLD_RADIO.md.
+add_targets("Independent shortwave","AM",6000,1000,[
+    (4840,"WWCR Nashville 4840"),(5890,"WWCR Nashville 5890"),
+], "Religious and independent talk; try after dark; check WWCR program guide.")
+add_targets("Independent shortwave","AM",6000,1000,[
+    (13845,"WWCR Nashville 13845"),
+], "Religious and independent talk; try during daylight.")
+add_targets("Independent shortwave","AM",6000,1000,[
+    (7570,"WRMI Florida west beam"),(9455,"WRMI Florida northwest"),
+    (5850,"WRMI Florida northwest"),(9395,"WRMI Florida north"),(5950,"WRMI Florida north")
+], "Independent, religious and international programming; check WRMI schedule.")
+add_targets("World shortwave","AM",6000,1000,[
+    (7220,"Radio Romania International"),(7410,"Radio Romania alternate")
+], "English West Coast service 04:00-05:00 UTC; alternate may be inactive.")
+add_targets("World shortwave","AM",6000,1000,[
+    (6075,"KNLS Alaska English"),(9680,"KNLS Alaska English")
+], "Christian broadcaster aimed at East Asia; 6075 at 08 UTC, 9680 at 10 UTC.")
+add_targets("World shortwave","AM",6000,1000,[
+    (9435,"Voice of Korea candidate"),(11710,"Voice of Korea candidate")
+], "North Korean international broadcasts; check language and schedule; difficult DX.")
+add_targets("Pacific HF weather","USB",2700,1000,[
+    (4426,"USCG Point Reyes night"),
+], "Scheduled synthesized marine forecast 0430/1030 UTC.")
+add_targets("Pacific HF weather","USB",2700,1000,[
+    (8764,"USCG Pacific forecast 8764"),(13089,"USCG Pacific forecast 13089")
+], "Point Reyes 0430/1030/1630/2230 UTC; also shared with Honolulu and other stations.")
+add_targets("Pacific HF weather","USB",2700,1000,[
+    (17314,"USCG Point Reyes day"),
+], "Scheduled marine forecast 1630/2230 UTC.")
+add_targets("Pacific HF weather","USB",2700,1000,[
+    (6501,"USCG Kodiak / Honolulu"),
+], "Kodiak 0203/1645 UTC; Honolulu 0600/1200 UTC; shared frequency.")
+add_targets("Weather fax","USB",3000,1000,[
+    (4344.1,"NMC fax 4346 night"),(8680.1,"NMC fax 8682"),
+    (12784.1,"NMC fax 12786"),(17149.3,"NMC fax 17151.2"),
+    (22525.1,"NMC fax 22527 day")
+], "Point Reyes weather charts. USB dial is assigned frequency minus 1.9 kHz; external fax decoder required.")
+add_targets("Victoria repeaters","NFM",12000,1e6,[
+    (146.840,"VE7VIC WARA main"),
+], "Local nets: Mon/Tue/Wed 7pm; Thu YL 7pm, newcomers 8:15pm; Wed Canada IRLP 8am Pacific. Holidays may vary.")
+add_targets("Victoria repeaters","NFM",12000,1e6,[
+    (146.660,"WARA Salt Spring"),(224.140,"WARA Mt McDonald 1.25m"),
+    (444.875,"WARA Mt McDonald 70cm"),(443.575,"VE7RAA Island Trunk"),
+    (147.120,"VE7RBA Saanich"),(146.760,"W7FEL Port Angeles")
+], "Analog repeater output; receive only, no offset or tone needed. Activity varies.")
+add_targets("HF radio nets","USB",2700,1000,[
+    (14140,"Trans Canada Net"),
+], "Sunday and most Canadian statutory holidays 1800 UTC (10am PST / 11am PDT).")
+add_targets("HF radio nets","LSB",2700,1000,[
+    (3729,"BC Public Service Net"),
+], "Daily 0130 UTC (5:30pm PST / 6:30pm PDT, previous local day).")
+add_targets("HF radio nets","LSB",2700,1000,[
+    (3775,"BC Northern Net"),
+], "Daily 0200 UTC (6pm PST / 7pm PDT, previous local day).")
+add_targets("HF radio nets","LSB",2700,1000,[
+    (7284,"Noontime Net 40m"),
+], "Daily informal portion from 10:30am Pacific; formal portion follows.")
+add_targets("HF radio nets","LSB",2700,1000,[
+    (3970,"Noontime Net 75m"),
+], "Daily informal portion from 11:30am Pacific; formal portion follows.")
+HF_GROUPS=("40m / 20m","Amateur HF","Time signals","AM DX","HF radio nets","World shortwave","Independent shortwave","Pacific HF weather","Weather fax","Shortwave browse")
 MARINE_GROUPS=("Marine weather","AIS tracking","Marine voice")
-VHF_GROUPS=("Local FM","Regional FM","Airband")+MARINE_GROUPS+("Aircraft tracking",)
+VHF_GROUPS=("Local FM","Regional FM","Airband","Victoria repeaters")+MARINE_GROUPS+("Aircraft tracking",)
 PROFILES={
     "Original MLA-30+": HF_GROUPS,
     "Copper MegaLoop XL": HF_GROUPS,
@@ -94,8 +154,8 @@ PROFILES={
     "Long wire / water pipe": HF_GROUPS,
     "Long wire / counterpoise": HF_GROUPS,
     "Donut WB": HF_GROUPS+VHF_GROUPS,
-    "Nagoya NA-701": MARINE_GROUPS+("Airband","Local FM","Regional FM"),
-    "Telescopic": ("Local FM","Regional FM","Airband")+MARINE_GROUPS+HF_GROUPS,
+    "Nagoya NA-701": MARINE_GROUPS+("Airband","Local FM","Regional FM","Victoria repeaters"),
+    "Telescopic": VHF_GROUPS+HF_GROUPS,
     "ADS-B 1090 (planned)": ("Aircraft tracking",),
     "Marine 162 MHz (planned)": MARINE_GROUPS,
     "Airband 125 MHz (planned)": ("Airband",),
@@ -1037,7 +1097,7 @@ def sample_browser(root):
 def run_gui(url):
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
-    root=tk.Tk(); root.title("TROLLfx // SIGNAL HUNTER 0.6.0")
+    root=tk.Tk(); root.title("TROLLfx // SIGNAL HUNTER 0.6.1")
     root.geometry("1380x900"); root.minsize(800,600)
     bg="#17211e"; panel="#22312b"; fg="#d5e5c6"; accent="#b5e48b"; dim="#91a999"
     root.configure(bg=bg)
@@ -1068,7 +1128,7 @@ def run_gui(url):
     def label(parent,text,size=10,color=fg):
         return tk.Label(parent,text=text,font=("Segoe UI",size),bg=bg,fg=color)
     header=tk.Frame(root,bg=bg); header.pack(fill="x",padx=16,pady=(12,4))
-    label(header,"TROLLfx  /  SIGNAL HUNTER 0.6.0",21,accent).pack(side="left")
+    label(header,"TROLLfx  /  SIGNAL HUNTER 0.6.1",21,accent).pack(side="left")
     conn=ttk.Button(header,text="Connect",command=lambda: cmds.put(("connect",endpoint.get().strip())))
     conn.pack(side="right"); ttk.Entry(header,textvariable=endpoint,width=26).pack(side="right",padx=6)
     meter=tk.Frame(root,bg=bg); meter.pack(fill="x",padx=16,pady=6)
@@ -1600,6 +1660,16 @@ def recording_self_test():
 
 
 def self_test():
+    assert len(select("Independent shortwave")) == 8
+    assert len(select("Victoria repeaters")) == 7
+    assert len(select("HF radio nets")) == 5
+    assert select("HF radio nets")[0].hz == 14140000
+    assert select("Victoria repeaters")[0].hz == 146840000
+    assert len(select("World shortwave")) == 15
+    assert [p.hz for p in select("Pacific HF weather")] == [4426000,8764000,13089000,17314000,6501000]
+    assert [p.hz for p in select("Weather fax")] == [4344100,8680100,12784100,17149300,22525100]
+    assert all(p.mode=="USB" and p.bw==3000 for p in select("Weather fax"))
+    assert all(g in PROFILES["Long wire / water pipe"] for g in ("Independent shortwave","Pacific HF weather","Weather fax"))
     recording_self_test()
     from websockets.sync.server import serve
     data=dict(zip(TUNE_KEYS,("5000000","5000000","AM","5000")))
